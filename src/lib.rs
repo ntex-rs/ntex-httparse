@@ -497,22 +497,23 @@ pub fn parse_method(src: &[u8]) -> Result<&str> {
 /// before the cursor were accepted by a previous call.
 #[inline]
 fn parse_method_inner(bytes: &mut Bytes<'_, '_>) -> Result<SlicePos> {
-    const GET: [u8; 4] = *b"GET ";
-    const POST: [u8; 4] = *b"POST";
+    const GET: u32 = u32::from_le_bytes(*b"GET ");
+    const POST: u32 = u32::from_le_bytes(*b"POST");
 
     if bytes.cursor() == bytes.start() {
-        match bytes.peek_n::<4>() {
-            Some(GET) => {
+        // one word compare, a match on `[u8; 4]` compiles to 4 byte compares
+        if let Some(four) = bytes.peek_n::<4>() {
+            let w = u32::from_le_bytes(four);
+            if w == GET {
                 // we matched "GET " which has 4 bytes and is ASCII
                 bytes.advance(4);
                 return Ok(Status::Complete(bytes.slice_position(1)));
             }
-            Some(POST) if bytes.peek_ahead(4) == Some(b' ') => {
+            if w == POST && bytes.peek_ahead(4) == Some(b' ') {
                 // we matched "POST " which has 5 bytes
                 bytes.advance(5);
                 return Ok(Status::Complete(bytes.slice_position(1)));
             }
-            _ => {}
         }
         // First char must be a token char, it can't be a space which would
         // indicate an empty token.
@@ -557,7 +558,9 @@ fn parse_reason(bytes: &mut Bytes<'_, '_>, seen_obs_text: &mut bool) -> Result<S
     while let Some(b) = bytes.peek() {
         if n == SCALAR_PREFIX {
             if !matches!(b, b'\r' | b'\n') {
-                match_reason_vectored(bytes, seen_obs_text);
+                let (m, obs_text) = simd::match_reason(bytes.as_ref());
+                bytes.advance(m);
+                *seen_obs_text |= obs_text;
             }
             break;
         }
@@ -598,21 +601,6 @@ fn parse_reason(bytes: &mut Bytes<'_, '_>, seen_obs_text: &mut bool) -> Result<S
                 reason
             },
         ));
-    }
-}
-
-#[inline(never)]
-fn match_reason_vectored(bytes: &mut Bytes<'_, '_>, seen_obs_text: &mut bool) {
-    let from = bytes.cursor();
-    simd::match_header_value_vectored(bytes);
-    if !*seen_obs_text {
-        let scanned = bytes.since(from);
-        // Keep the tail separate so is_ascii uses word checks rather than
-        // a byte-at-a-time remainder after its vector loop.
-        let (blocks, tail) = scanned.split_at(scanned.len() & !63);
-        if !blocks.is_ascii() || !tail.is_ascii() {
-            *seen_obs_text = true;
-        }
     }
 }
 
@@ -1310,6 +1298,72 @@ mod tests {
         Err(Error::Version)
     }
 
+    /// STATEMENT: `parse_version` accepts exactly `HTTP/1.` followed by a digit,
+    /// and reports a short prefix of it as partial.
+    ///
+    /// HOW:
+    /// - Replace each byte of `HTTP/1.0` and `HTTP/1.1` with every byte value.
+    /// - Check each result, and the result for each prefix shorter than 8
+    ///   bytes, against a byte-by-byte model.
+    #[test]
+    fn test_version_against_model() {
+        let model = |v: &[u8]| -> Result<u8> {
+            for (i, &b) in v.iter().enumerate().take(7) {
+                if b != b"HTTP/1."[i] {
+                    return Err(Error::Version);
+                }
+            }
+            match v.get(7) {
+                None => Ok(Status::Partial),
+                Some(b'0') => Ok(Status::Complete(0)),
+                Some(b) if b.is_ascii_digit() => Ok(Status::Complete(1)),
+                Some(_) => Err(Error::Version),
+            }
+        };
+        let bytes: Vec<u8> = if cfg!(miri) {
+            vec![
+                0x00, b'.', b'/', b'0', b'1', b'2', b'9', b'H', b'h', 0x80, 0xb0, 0xb1, 0xff,
+            ]
+        } else {
+            (0..=255).collect()
+        };
+        for base in [b"HTTP/1.0", b"HTTP/1.1"] {
+            for pos in 0..8 {
+                for &b in &bytes {
+                    let mut v = *base;
+                    v[pos] = b;
+                    for len in 0..=8 {
+                        assert_eq!(
+                            version::parse_version(&v[..len]),
+                            model(&v[..len]),
+                            "{:?}",
+                            &v[..len]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// STATEMENT: Methods that start like `GET ` or `POST ` but differ are parsed
+    /// as tokens, and a `POST` without the following byte is partial.
+    #[test]
+    fn test_method_fast_path_boundaries() {
+        for (src, res) in [
+            (&b"GET /"[..], Ok(Status::Complete("GET"))),
+            (b"POST /", Ok(Status::Complete("POST"))),
+            (b"POSTX /", Ok(Status::Complete("POSTX"))),
+            (b"GETX /", Ok(Status::Complete("GETX"))),
+            (b"GEt /", Ok(Status::Complete("GEt"))),
+            (b"POST", Ok(Status::Partial)),
+            (b"GET", Ok(Status::Partial)),
+            (b"POST\t/", Err(Error::Token)),
+            (b"GET\t/", Err(Error::Token)),
+        ] {
+            assert_eq!(parse_method(src), res, "{src:?}");
+        }
+    }
+
     req_err! {
         test_request_with_empty_method,
         b" / HTTP/1.1\r\n\r\n",
@@ -1656,6 +1710,40 @@ mod tests {
                                 "{ctx}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_response_reason_tab_and_obs_text() {
+        const PREFIX: &[u8] = b"HTTP/1.1 200 ";
+        let lens: &[usize] = if cfg!(miri) {
+            &[2, 9, 17]
+        } else {
+            &[2, 8, 9, 10, 16, 17, 24, 25, 33, 40, 65, 80]
+        };
+        for &len in lens {
+            for first in 0..len {
+                for second in first + 1..len {
+                    for (a, b) in [(b'\t', 0xff), (0x80, b'\t'), (b'\t', b'\t'), (0x80, 0xff)] {
+                        let mut reason = vec![b'a'; len];
+                        reason[first] = a;
+                        reason[second] = b;
+                        let buf = [PREFIX, &reason, b"\r\n"].concat();
+                        let expected = if a >= 0x80 || b >= 0x80 {
+                            SlicePos::default()
+                        } else {
+                            SlicePos {
+                                start: PREFIX.len(),
+                                end: PREFIX.len() + len,
+                            }
+                        };
+                        let ctx = format!("len {len} {a:#x} at {first} {b:#x} at {second}");
+                        let mut resp = Response::default();
+                        assert_eq!(resp.parse(&buf), Ok(Status::Complete(buf.len())), "{ctx}");
+                        assert_eq!(resp.reason, expected, "{ctx}");
                     }
                 }
             }

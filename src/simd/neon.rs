@@ -174,6 +174,42 @@ pub fn match_header_value_vectored(bytes: &mut Bytes) {
     bytes.advance(pos + super::swar::match_header_value_slice(tail));
 }
 
+/// Returns the number of leading printable ASCII (`0x20..=0x7E`) bytes in `src`.
+#[inline(always)]
+pub fn match_printable(src: &[u8]) -> usize {
+    let len = src.len();
+    if len < 16 {
+        return super::swar::match_printable(src);
+    }
+    let ptr = src.as_ptr();
+    let end = len - 16;
+    let mut pos = 0;
+    // SAFETY: module is compiled only on aarch64 with neon; loads stay within
+    // `pos <= end` and the overlapping last block at `end`.
+    unsafe {
+        let low = vdupq_n_u8(0x20);
+        let span = vdupq_n_u8(0x5F);
+        loop {
+            let inv = nibble_mask(vcgeq_u8(vsubq_u8(vld1q_u8(ptr.add(pos)), low), span));
+            if inv != 0 {
+                return pos + first_nibble_pos(inv);
+            }
+            pos += 16;
+            if pos > end {
+                break;
+            }
+        }
+        if pos < len {
+            // Overlapping last block, the bytes before `pos` are printable.
+            let inv = nibble_mask(vcgeq_u8(vsubq_u8(vld1q_u8(ptr.add(end)), low), span));
+            if inv != 0 {
+                return end + first_nibble_pos(inv);
+            }
+        }
+    }
+    len
+}
+
 #[inline(always)]
 pub fn match_uri_vectored(bytes: &mut Bytes) {
     let src = bytes.as_ref();

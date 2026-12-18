@@ -164,6 +164,51 @@ pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
     outlier + match_header_value_outlier(src.get_unchecked(outlier..))
 }
 
+/// Out-of-line 16-byte/32-byte SSE2 scanner returning the number of leading
+/// printable ASCII (`0x20..=0x7E`) bytes in `src`.
+#[allow(dead_code)]
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn match_printable_long(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    if len < 16 {
+        return super::swar::match_printable(src);
+    }
+    let bias = _mm_set1_epi8(0x60);
+    let limit = _mm_set1_epi8(-34);
+    let mut pos = 0usize;
+    while pos + 32 <= len {
+        let dat0 = _mm_loadu_si128(ptr.add(pos).cast());
+        let dat1 = _mm_loadu_si128(ptr.add(pos + 16).cast());
+        let inv0 = _mm_cmpgt_epi8(_mm_add_epi8(dat0, bias), limit);
+        let inv1 = _mm_cmpgt_epi8(_mm_add_epi8(dat1, bias), limit);
+        if _mm_movemask_epi8(_mm_or_si128(inv0, inv1)) != 0 {
+            let m = _mm_movemask_epi8(inv0) as u32 | ((_mm_movemask_epi8(inv1) as u32) << 16);
+            return pos + m.trailing_zeros() as usize;
+        }
+        pos += 32;
+    }
+    if pos + 16 <= len {
+        let dat = _mm_loadu_si128(ptr.add(pos).cast());
+        let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, bias), limit)) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 16;
+    }
+    if pos < len {
+        // Overlapping last block, the bytes before `pos` are printable.
+        let end = len - 16;
+        let dat = _mm_loadu_si128(ptr.add(end).cast());
+        let mask = _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_add_epi8(dat, bias), limit)) as u32;
+        if mask != 0 {
+            return end + mask.trailing_zeros() as usize;
+        }
+    }
+    len
+}
+
 #[allow(dead_code)]
 pub(crate) struct Sse2HeaderMatcher {
     bias: __m128i,

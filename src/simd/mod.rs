@@ -178,6 +178,12 @@ mod sse2_compile_time {
     }
 
     #[inline(always)]
+    pub fn match_printable(src: &[u8]) -> usize {
+        // SAFETY: `sse2` target feature is enabled at compile time.
+        unsafe { super::sse2::match_printable_long(src) }
+    }
+
+    #[inline(always)]
     pub(crate) fn parse_headers_block<'h>(
         src: &[u8],
         out: &'h mut [core::mem::MaybeUninit<crate::Header>],
@@ -253,6 +259,12 @@ mod avx2_compile_time {
     }
 
     #[inline(always)]
+    pub fn match_printable(src: &[u8]) -> usize {
+        // SAFETY: `avx2` target feature is enabled at compile time.
+        unsafe { super::avx2::match_printable_long(src) }
+    }
+
+    #[inline(always)]
     pub(crate) fn parse_headers_block<'h>(
         src: &[u8],
         out: &'h mut [core::mem::MaybeUninit<crate::Header>],
@@ -291,6 +303,32 @@ mod neon;
     target_feature = "neon",
 ))]
 pub use self::neon::*;
+
+/// Scans a reason phrase, returns the number of leading header-value bytes
+/// in `src` and whether any of them is obs-text (`0x80..=0xFF`).
+///
+/// Printable ASCII is checked in a single pass, HTAB and obs-text are rare.
+#[inline(never)]
+pub(crate) fn match_reason(src: &[u8]) -> (usize, bool) {
+    let n = match_printable(src);
+    match src.get(n) {
+        Some(&b) if swar::is_rare_header_value_byte(b) => match_reason_rare(src, n),
+        _ => (n, false),
+    }
+}
+
+/// Finishes a reason phrase scan after a HTAB or obs-text byte at `src[n]`.
+#[cold]
+#[inline(never)]
+fn match_reason_rare(src: &[u8], n: usize) -> (usize, bool) {
+    let rest = &src[n + 1..];
+    let mut st = crate::State::default();
+    let mut bytes = crate::iter::Bytes::new(rest, &mut st);
+    match_header_value_vectored(&mut bytes);
+    let m = bytes.cursor();
+    let obs_text = src[n] >= 0x80 || !rest[..m].is_ascii();
+    (n + 1 + m, obs_text)
+}
 
 #[cfg(test)]
 mod tests {
@@ -540,6 +578,73 @@ mod tests {
                     super::avx2::match_uri_vectored(b);
                 });
             }
+        }
+    }
+
+    /// STATEMENT: Every printable-ASCII scanner stops at the first byte outside
+    /// `0x20..=0x7E`, and `match_reason` stops at the first non header-value
+    /// byte, across all block-size and overlapping-tail boundary lengths.
+    ///
+    /// HOW:
+    /// - Run `check_scanner` for the SWAR, selected, and available x86 SSE2 and
+    ///   AVX2 printable scanners, and for `match_reason`.
+    #[test]
+    fn match_printable_and_reason_boundaries() {
+        fn scan(f: fn(&[u8]) -> usize) -> impl Fn(&mut Bytes<'_, '_>) {
+            move |b| {
+                let n = f(b.as_ref());
+                b.advance(n);
+            }
+        }
+        let is_printable = |b: u8| (0x20..=0x7e).contains(&b);
+
+        check_scanner(
+            "swar::printable",
+            b'a',
+            is_printable,
+            &scan(super::swar::match_printable),
+        );
+        check_scanner(
+            "selected::printable",
+            b'a',
+            is_printable,
+            &scan(super::match_printable),
+        );
+        check_scanner(
+            "reason",
+            b'a',
+            crate::utils::is_header_value_token,
+            &scan(|src| super::match_reason(src).0),
+        );
+
+        #[cfg(all(
+            not(any(httparse_disable_simd, miri)),
+            any(feature = "std", target_feature = "sse2", target_feature = "avx2"),
+            any(target_arch = "x86", target_arch = "x86_64"),
+        ))]
+        if std::is_x86_feature_detected!("sse2") {
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            check_scanner(
+                "sse2::printable",
+                b'a',
+                is_printable,
+                &scan(|src| unsafe { super::sse2::match_printable_long(src) }),
+            );
+        }
+
+        #[cfg(all(
+            not(any(httparse_disable_simd, miri)),
+            any(target_feature = "avx2", feature = "std"),
+            any(target_arch = "x86", target_arch = "x86_64"),
+        ))]
+        if std::is_x86_feature_detected!("avx2") {
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            check_scanner(
+                "avx2::printable",
+                b'a',
+                is_printable,
+                &scan(|src| unsafe { super::avx2::match_printable_long(src) }),
+            );
         }
     }
 
