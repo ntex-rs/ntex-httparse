@@ -1,7 +1,9 @@
 use std::{hint::black_box, mem::MaybeUninit, time::Duration};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use ntex_httparse::{Header, HeaderParsed, HeadersStatus, Request, Response, SlicePos, State};
+use ntex_httparse::{
+    Header, HeaderParsed, HeadersStatus, Request, Response, SlicePos, State, Status,
+};
 
 const REQ_SHORT: &[u8] = b"\
 GET / HTTP/1.0\r\n\
@@ -205,12 +207,20 @@ fn reason(c: &mut Criterion) {
     }
 }
 
+// The `version` and `method` benches black-box the input so the inlined parse
+// cannot be hoisted out of the timing loop, and return a scalar so the result
+// copy does not hit a store-forwarding stall on x86.
 fn version(c: &mut Criterion) {
     fn _version(c: &mut Criterion, name: &str, input: &'static [u8]) {
         c.benchmark_group("version")
             .throughput(Throughput::Bytes(input.len() as u64))
             .bench_function(name, |b| {
-                b.iter(|| black_box(ntex_httparse::parse_version(input).unwrap()))
+                b.iter(
+                    || match ntex_httparse::parse_version(black_box(input)).unwrap() {
+                        Status::Complete(v) => v,
+                        Status::Partial => u8::MAX,
+                    },
+                )
             });
     }
 
@@ -224,7 +234,12 @@ fn method(c: &mut Criterion) {
         c.benchmark_group("method")
             .throughput(Throughput::Bytes(input.len() as u64))
             .bench_function(name, |b| {
-                b.iter(|| black_box(ntex_httparse::parse_method(input).unwrap()))
+                b.iter(|| {
+                    ntex_httparse::parse_method(black_box(input))
+                        .unwrap()
+                        .unwrap()
+                        .len()
+                })
             });
     }
 

@@ -12,32 +12,46 @@ pub fn parse_version(src: &[u8]) -> Result<u8> {
     parse_version_inner(&mut bytes)
 }
 
+const H10: u64 = u64::from_le_bytes(*b"HTTP/1.0");
+// '0' and '1' differ only in this bit of the minor version digit
+const MINOR_LSB: u64 = 1 << 56;
+
+// Kept small so it inlines; the slow paths take values, not `bytes`, so the
+// caller's `State` is not forced to memory.
 #[inline]
 #[allow(missing_docs)]
 pub(crate) fn parse_version_inner(bytes: &mut Bytes<'_, '_>) -> Result<u8> {
     if let Some(eight) = bytes.peek_n::<8>() {
-        const H10: u64 = u64::from_ne_bytes(*b"HTTP/1.0");
-        const H11: u64 = u64::from_ne_bytes(*b"HTTP/1.1");
+        let w = u64::from_le_bytes(eight);
         // peek_n before ensures within bounds
         bytes.advance(8);
-        return match u64::from_ne_bytes(eight) {
-            H10 => Ok(Status::Complete(0)),
-            H11 => Ok(Status::Complete(1)),
-            _ if eight[..7] == *b"HTTP/1." && eight[7].is_ascii_digit() => Ok(Status::Complete(1)),
-            _ => Err(Error::Version),
-        };
+        if (w ^ H10) & !MINOR_LSB == 0 {
+            return Ok(Status::Complete(u8::from(w & MINOR_LSB != 0)));
+        }
+        return parse_version_other(eight);
     }
+    parse_version_partial(bytes.as_ref())
+}
 
-    // else (but not in `else` because of borrow checker)
+/// `HTTP/1.2` to `HTTP/1.9`, or an invalid version.
+#[cold]
+#[inline(never)]
+fn parse_version_other(eight: [u8; 8]) -> Result<u8> {
+    if eight[..7] == *b"HTTP/1." && eight[7].is_ascii_digit() {
+        Ok(Status::Complete(1))
+    } else {
+        Err(Error::Version)
+    }
+}
 
-    // If there aren't at least 8 bytes, we still want to detect early
-    // if this is a valid version or not. If it is, we'll return Partial.
-    expect!(bytes.next() == b'H' => Err(Error::Version));
-    expect!(bytes.next() == b'T' => Err(Error::Version));
-    expect!(bytes.next() == b'T' => Err(Error::Version));
-    expect!(bytes.next() == b'P' => Err(Error::Version));
-    expect!(bytes.next() == b'/' => Err(Error::Version));
-    expect!(bytes.next() == b'1' => Err(Error::Version));
-    expect!(bytes.next() == b'.' => Err(Error::Version));
-    Ok(Status::Partial)
+/// Fewer than 8 bytes: `Partial` if they are a prefix of `HTTP/1.`, so an
+/// invalid version is detected early.
+#[cold]
+#[inline(never)]
+fn parse_version_partial(rest: &[u8]) -> Result<u8> {
+    if b"HTTP/1.".starts_with(rest) {
+        Ok(Status::Partial)
+    } else {
+        Err(Error::Version)
+    }
 }

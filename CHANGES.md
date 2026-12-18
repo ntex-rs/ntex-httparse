@@ -1,5 +1,11 @@
 # Changes
 
+## [2.5.1] - 2026-12-18
+
+* Speed up request and response line parsing by inlining the `HTTP/1.0` and
+  `HTTP/1.1` version check and matching the `GET` and `POST` method fast paths
+  with a single 4-byte compare
+
 ## [2.5.0] - 2026-12-17
 
 * Remove loop-carried bit-scan dependencies in SSE2, AVX2, and NEON vectored
