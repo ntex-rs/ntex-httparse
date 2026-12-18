@@ -119,6 +119,21 @@ unsafe fn match_header_value_runtime_long(src: &[u8]) -> usize {
     }
 }
 
+#[inline(always)]
+pub fn match_printable(src: &[u8]) -> usize {
+    if src.len() < 16 {
+        return super::swar::match_printable(src);
+    }
+    // SAFETY: calls are guarded by a runtime feature check.
+    unsafe {
+        match get_runtime_feature() {
+            AVX2 => avx2::match_printable_long(src),
+            SSSE3 | SSE2 => sse2::match_printable_long(src),
+            _ => super::swar::match_printable(src),
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn parse_headers_block<'h>(
     src: &[u8],

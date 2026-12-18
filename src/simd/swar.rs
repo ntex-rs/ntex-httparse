@@ -162,6 +162,39 @@ pub(crate) fn match_header_value_swar_long(src: &[u8]) -> usize {
     match_header_value_slice(src)
 }
 
+/// Returns the number of leading printable ASCII (`0x20..=0x7E`) bytes in `src`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn match_printable(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    if len < BLOCK_SIZE {
+        return src
+            .iter()
+            .position(|b| !matches!(b, 0x20..=0x7e))
+            .unwrap_or(len);
+    }
+    let mut pos = 0usize;
+    while pos + BLOCK_SIZE <= len {
+        // SAFETY: `pos + BLOCK_SIZE <= len`.
+        let (_, mask) = unsafe { header_value_word_mask(ptr.add(pos)) };
+        if mask != 0 {
+            return pos + first_byte_pos(mask);
+        }
+        pos += BLOCK_SIZE;
+    }
+    if pos < len {
+        // Overlapping last word, the bytes before `pos` are printable.
+        let end = len - BLOCK_SIZE;
+        // SAFETY: `BLOCK_SIZE <= len`.
+        let (_, mask) = unsafe { header_value_word_mask(ptr.add(end)) };
+        if mask != 0 {
+            return end + first_byte_pos(mask);
+        }
+    }
+    len
+}
+
 /// Fast inline prefix (up to two `BLOCK_SIZE` words) for x86/x86-64 header
 /// values, handing longer values to an out-of-line scanner (`long`: AVX2,
 /// SSE2, or hoisted-constant SWAR). Short requests never execute SIMD

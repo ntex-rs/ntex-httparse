@@ -6,6 +6,10 @@
   `HTTP/1.1` version check and matching the `GET` and `POST` method fast paths
   with a single 4-byte compare
 
+* Speed up response reason-phrase parsing with a single printable-ASCII scan
+  (SWAR, SSE2, AVX2, and NEON), falling back to a header-value scan only for
+  reasons containing HTAB or obs-text
+
 ## [2.5.0] - 2026-12-17
 
 * Remove loop-carried bit-scan dependencies in SSE2, AVX2, and NEON vectored

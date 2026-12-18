@@ -246,6 +246,56 @@ pub(crate) unsafe fn match_header_value_long(src: &[u8]) -> usize {
     outlier + match_header_value_outlier(src.get_unchecked(outlier..))
 }
 
+/// Out-of-line 32-byte/64-byte AVX2 scanner returning the number of leading
+/// printable ASCII (`0x20..=0x7E`) bytes in `src`.
+#[allow(dead_code)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn match_printable_long(src: &[u8]) -> usize {
+    let len = src.len();
+    let ptr = src.as_ptr();
+    if len < 32 {
+        return super::sse2::match_printable_long(src);
+    }
+    // Shift printable ASCII `0x20..=0x7E` to signed `-128..=-34`; every
+    // byte outside (`< 0x20`, `0x7F`, `0x80..=0xFF`) maps to `> -34`.
+    let bias = _mm256_set1_epi8(0x60);
+    let limit = _mm256_set1_epi8(-34);
+    let mut pos = 0usize;
+    while pos + 64 <= len {
+        let dat0 = _mm256_loadu_si256(ptr.add(pos).cast());
+        let dat1 = _mm256_loadu_si256(ptr.add(pos + 32).cast());
+        let inv0 = _mm256_cmpgt_epi8(_mm256_add_epi8(dat0, bias), limit);
+        let inv1 = _mm256_cmpgt_epi8(_mm256_add_epi8(dat1, bias), limit);
+        if _mm256_movemask_epi8(_mm256_or_si256(inv0, inv1)) != 0 {
+            let m = u64::from(_mm256_movemask_epi8(inv0) as u32)
+                | (u64::from(_mm256_movemask_epi8(inv1) as u32) << 32);
+            return pos + m.trailing_zeros() as usize;
+        }
+        pos += 64;
+    }
+    if pos + 32 <= len {
+        let dat = _mm256_loadu_si256(ptr.add(pos).cast());
+        let mask =
+            _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_add_epi8(dat, bias), limit)) as u32;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 32;
+    }
+    if pos < len {
+        // Overlapping last block, the bytes before `pos` are printable.
+        let end = len - 32;
+        let dat = _mm256_loadu_si256(ptr.add(end).cast());
+        let mask =
+            _mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_add_epi8(dat, bias), limit)) as u32;
+        if mask != 0 {
+            return end + mask.trailing_zeros() as usize;
+        }
+    }
+    len
+}
+
 /// Hoisted AVX2 constants for [`parse_headers_block`].
 ///
 /// Only two printable-ASCII range constants stay live in YMM registers across

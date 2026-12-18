@@ -558,7 +558,9 @@ fn parse_reason(bytes: &mut Bytes<'_, '_>, seen_obs_text: &mut bool) -> Result<S
     while let Some(b) = bytes.peek() {
         if n == SCALAR_PREFIX {
             if !matches!(b, b'\r' | b'\n') {
-                match_reason_vectored(bytes, seen_obs_text);
+                let (m, obs_text) = simd::match_reason(bytes.as_ref());
+                bytes.advance(m);
+                *seen_obs_text |= obs_text;
             }
             break;
         }
@@ -599,21 +601,6 @@ fn parse_reason(bytes: &mut Bytes<'_, '_>, seen_obs_text: &mut bool) -> Result<S
                 reason
             },
         ));
-    }
-}
-
-#[inline(never)]
-fn match_reason_vectored(bytes: &mut Bytes<'_, '_>, seen_obs_text: &mut bool) {
-    let from = bytes.cursor();
-    simd::match_header_value_vectored(bytes);
-    if !*seen_obs_text {
-        let scanned = bytes.since(from);
-        // Keep the tail separate so is_ascii uses word checks rather than
-        // a byte-at-a-time remainder after its vector loop.
-        let (blocks, tail) = scanned.split_at(scanned.len() & !63);
-        if !blocks.is_ascii() || !tail.is_ascii() {
-            *seen_obs_text = true;
-        }
     }
 }
 
@@ -1723,6 +1710,40 @@ mod tests {
                                 "{ctx}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_response_reason_tab_and_obs_text() {
+        const PREFIX: &[u8] = b"HTTP/1.1 200 ";
+        let lens: &[usize] = if cfg!(miri) {
+            &[2, 9, 17]
+        } else {
+            &[2, 8, 9, 10, 16, 17, 24, 25, 33, 40, 65, 80]
+        };
+        for &len in lens {
+            for first in 0..len {
+                for second in first + 1..len {
+                    for (a, b) in [(b'\t', 0xff), (0x80, b'\t'), (b'\t', b'\t'), (0x80, 0xff)] {
+                        let mut reason = vec![b'a'; len];
+                        reason[first] = a;
+                        reason[second] = b;
+                        let buf = [PREFIX, &reason, b"\r\n"].concat();
+                        let expected = if a >= 0x80 || b >= 0x80 {
+                            SlicePos::default()
+                        } else {
+                            SlicePos {
+                                start: PREFIX.len(),
+                                end: PREFIX.len() + len,
+                            }
+                        };
+                        let ctx = format!("len {len} {a:#x} at {first} {b:#x} at {second}");
+                        let mut resp = Response::default();
+                        assert_eq!(resp.parse(&buf), Ok(Status::Complete(buf.len())), "{ctx}");
+                        assert_eq!(resp.reason, expected, "{ctx}");
                     }
                 }
             }
